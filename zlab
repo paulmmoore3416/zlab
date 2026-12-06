@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# zlab — a hands-on mainframe operations & systems-administration lab.
+# Runs MVS 3.8J (TK5) on Hercules inside an Ubuntu VM (QEMU/KVM) and gives
+# you z/OS-style tooling around it: z/OSMF REST, Zowe CLI, JES2 console,
+# TSO/ISPF over 3270, guided labs and incident scenarios.
+#
+# Usage: zlab <command>   (zlab help for the list)
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+HOME_DIR="${ZLAB_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/zlab}"
+IMG_URL="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
+SUMS_URL="https://cloud-images.ubuntu.com/noble/current/SHA256SUMS"
+BASE="$HOME_DIR/ubuntu-24.04.img"
+DISK="$HOME_DIR/zlab.qcow2"
+SEED="$HOME_DIR/seed.iso"
+PIDF="$HOME_DIR/qemu.pid"
+KEY="$HOME_DIR/id_ed25519"
+MEM="${ZLAB_MEM:-6G}"  CPUS="${ZLAB_CPUS:-4}"  SIZE="${ZLAB_DISK:-40G}"
+P_SSH="${ZLAB_SSH_PORT:-2222}"  P_3270="${ZLAB_3270_PORT:-3270}"
+P_HTTP="${ZLAB_ZOSMF_PORT:-8080}" P_HERC="${ZLAB_HERC_PORT:-8038}"
+P_FTP="${ZLAB_FTP_PORT:-2121}"  P_RDR="${ZLAB_RDR_PORT:-3505}"
+export ZOSMF_URL="${ZOSMF_URL:-http://localhost:$P_HTTP}"
+
+SSHOPT=(-i "$KEY" -p "$P_SSH" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+        -o LogLevel=ERROR -o ConnectTimeout=5)
+H=zlab@localhost
+
+c() { [[ -t 1 ]] && printf '\033[%sm%s\033[0m' "$1" "$2" || printf '%s' "$2"; }
+say() { printf '%s %s\n' "$(c '1;36' '==>')" "$*"; }
+die() { printf '%s %s\n' "$(c '1;31' 'error:')" "$*" >&2; exit 1; }
+running() { [[ -f $PIDF ]] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
+vssh() { ssh "${SSHOPT[@]}" "$H" "$@"; }
+need_vm() { running || die "the VM is not running (zlab up)"; }
+mvs_up() { vssh 'grep -q HTTPD054I /opt/mvs-tk5/log/3033.log 2>/dev/null' 2>/dev/null; }
+
+wait_mvs() {
+  printf '%s waiting for MVS to IPL (about a minute) ' "$(c '1;36' '==>')"
+  for _ in $(seq 180); do mvs_up && { echo " up"; return 0; }; printf .; sleep 2; done
+  echo; die "MVS did not come up; look at the console: zlab console"
+}
+
+sync_repo() {
+  tar -C "$REPO" --exclude=.git -cf - . | vssh 'rm -rf ~/zlab.new && mkdir ~/zlab.new && tar -C ~/zlab.new -xf - && rm -rf ~/zlab && mv ~/zlab.new ~/zlab'
+}
+
+accel() {
+  if [[ -w /dev/kvm ]]; then echo "-enable-kvm -cpu host"
+  elif [[ $(uname -s) == Darwin ]]; then echo "-accel hvf -cpu host"
+  else echo "-accel tcg"; fi
+}
+
+cmd_up() {
+  command -v qemu-system-x86_64 >/dev/null || die "QEMU not installed. Run: zlab setup"
+  command -v xorriso >/dev/null || die "xorriso not installed. Run: zlab setup"
+  mkdir -p "$HOME_DIR"
+  if running; then say "VM already running"; else
+    if [[ ! -f $BASE ]]; then
+      say "Downloading Ubuntu 24.04 LTS cloud image (~600 MB, one time)"
+      curl -fL --progress-bar -o "$BASE.part" "$IMG_URL"
+      want=$(curl -fsSL "$SUMS_URL" | awk '/noble-server-cloudimg-amd64.img$/{print $1}')
+      echo "$want  $BASE.part" | sha256sum -c --quiet - || die "image checksum mismatch"
+      mv "$BASE.part" "$BASE"
+    fi
+    [[ -f $KEY ]] || ssh-keygen -q -t ed25519 -N '' -C zlab -f "$KEY"
+    if [[ ! -f $DISK ]]; then
+      say "Creating VM disk ($SIZE, grows as used)"
+      qemu-img create -q -f qcow2 -F qcow2 -b "$BASE" "$DISK" "$SIZE"
+      local tmp; tmp=$(mktemp -d)
+      sed "s|__SSH_PUBKEY__|$(cat "$KEY.pub")|" "$REPO/cloud-init/user-data.tpl" > "$tmp/user-data"
+      cp "$REPO/cloud-init/meta-data" "$tmp/meta-data"
+      xorriso -as mkisofs -quiet -o "$SEED" -V cidata -J -r "$tmp/user-data" "$tmp/meta-data"
+      rm -rf "$tmp"
+    fi
+    say "Booting the VM ($CPUS vCPU, $MEM RAM)"
+    # shellcheck disable=SC2046
+    qemu-system-x86_64 -name zlab $(accel) -smp "$CPUS" -m "$MEM" \
+      -drive file="$DISK",if=virtio,discard=unmap \
+      -drive file="$SEED",media=cdrom,readonly=on \
+      -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$P_SSH-:22,hostfwd=tcp:127.0.0.1:$P_3270-:3270,hostfwd=tcp:127.0.0.1:$P_HTTP-:8080,hostfwd=tcp:127.0.0.1:$P_HERC-:8038,hostfwd=tcp:127.0.0.1:$P_FTP-:2121,hostfwd=tcp:127.0.0.1:$P_RDR-:3505" \
+      -display none -serial file:"$HOME_DIR/serial.log" \
+      -daemonize -pidfile "$PIDF"
+  fi
+  printf '%s waiting for SSH ' "$(c '1;36' '==>')"
+  for _ in $(seq 150); do vssh true 2>/dev/null && break; printf .; sleep 2; done; echo
+  vssh true 2>/dev/null || die "VM did not answer on SSH; see $HOME_DIR/serial.log"
+  vssh 'cloud-init status --wait >/dev/null 2>&1 || true'
+  sync_repo
+  if ! vssh 'test -x /opt/mvs-tk5/mvs && systemctl is-enabled mvs >/dev/null 2>&1'; then
+    say "First boot: provisioning (TK5 ~450 MB download, packages, Zowe CLI). ~5-10 min."
+    vssh 'sudo bash ~/zlab/scripts/provision.sh ~/zlab'
+  else
+    vssh 'sudo install -m755 ~/zlab/tools/{mvs-start,mvs-halt,mvscmd,zlab-newvol} /usr/local/bin/ && sudo install -m755 ~/zlab/tools/zosmf.py /usr/local/bin/zosmf && sudo install -m755 ~/zlab/tools/zscenario /usr/local/bin/zscenario'
+  fi
+  vssh 'systemctl is-active mvs >/dev/null || sudo systemctl start mvs'
+  wait_mvs
+  cat <<EOF
+
+  $(c 1 'zlab is up.')  MVS 3.8J is IPLed and JES2 is running.
+
+    TSO/ISPF (3270) .... zlab tso            logon HERC01 / CUL8TR
+    MVS console ........ zlab console        (Ctrl-b d to detach)
+    Run a job .......... zlab job labs/02-jcl-and-jes2/01-allocate.jcl
+    Labs ............... $REPO/labs  (start with labs/01-first-contact)
+
+EOF
+}
+
+cmd_down() {
+  running || { say "VM is not running"; return 0; }
+  say "Orderly MVS shutdown, then powering off the VM (up to ~3 min)"
+  vssh 'sudo systemctl stop mvs; sudo systemctl poweroff' 2>/dev/null || true
+  for _ in $(seq 90); do running || break; sleep 2; done
+  running && kill "$(cat "$PIDF")"
+  rm -f "$PIDF"; say "stopped"
+}
+
+cmd_status() {
+  if ! running; then echo "VM:   $(c 31 stopped)   (zlab up)"; return 0; fi
+  echo "VM:   $(c 32 running)   pid $(cat "$PIDF"), state in $HOME_DIR"
+  if mvs_up; then
+    echo "MVS:  $(c 32 'up')        z/OSMF $ZOSMF_URL   3270 localhost:$P_3270   Hercules http://localhost:$P_HERC"
+  else
+    echo "MVS:  $(c 33 'not up')    (zlab ipl, or zlab console to watch)"
+  fi
+}
+
+cmd_tso() {
+  need_vm
+  if command -v x3270 >/dev/null && [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
+    exec x3270 -model 3279-4 -port "$P_3270" localhost
+  elif command -v c3270 >/dev/null; then
+    exec c3270 -model 3279-4 -port "$P_3270" localhost
+  else
+    exec ssh -t "${SSHOPT[@]}" "$H" 'c3270 -model 3279-4 localhost:3270'
+  fi
+}
+
+cmd_labs_setup() {
+  need_vm
+  say "Creating the lab data the later labs and scenarios build on (labs 02 + 05)"
+  local Z="python3 $REPO/tools/zosmf.py"
+  $Z job "$REPO/labs/02-jcl-and-jes2/01-allocate.jcl" --quiet
+  $Z job "$REPO/labs/02-jcl-and-jes2/02-load-and-print.jcl" --quiet
+  $Z job "$REPO/labs/05-cobol-batch-application/01-setup-libraries.jcl" --quiet
+  $Z put "$REPO/labs/05-cobol-batch-application/CUSTRPT.cbl" "HERC01.ZLAB.COBOL(CUSTRPT)"
+  $Z job "$REPO/labs/05-cobol-batch-application/02-compile-link.jcl" --quiet
+}
+
+usage() {
+  cat <<EOF
+$(c 1 zlab) — mainframe operations & sysadmin lab (MVS 3.8J TK5 on Hercules)
+
+ Lifecycle
+   setup               install host prerequisites (QEMU, xorriso)
+   up                  create/boot the VM, provision it, IPL MVS
+   down                orderly MVS shutdown + power off the VM
+   status              VM and MVS state
+   destroy             delete the VM disk (keeps downloads)
+
+ Mainframe
+   tso                 3270 terminal to TSO/ISPF (x3270, else c3270)
+   console             the Hercules panel = MVS master console (Ctrl-b d)
+   oper 'CMD'          one operator command, e.g. zlab oper 'D A,L'
+   ipl | shutdown      IPL MVS / orderly shutdown (VM keeps running)
+   web                 open the Hercules web console
+
+ Jobs & data (z/OSMF REST — the same API as z/OS)
+   job FILE.jcl [--all|--dd DD]   submit, wait, show RC and output
+   sub 'DSN(MEMBER)'              submit JCL stored in a data set
+   jobs [PREFIX*]                 list jobs on the JES2 spool
+   spool JOB JOBID [--dd DD]      print job output
+   put FILE 'DSN(MEMBER)'         upload a source file
+   cat 'DSN(MEMBER)' | ds 'HLQ.*' | members DSN
+
+ Learning
+   labs-setup          create the data used by labs 06+ and the scenarios
+   scenario ...        incident simulator: list | start N | check N | hint N
+   test                run the lab verification suite against your system
+   ssh [CMD]           shell in the Ubuntu VM
+EOF
+}
+
+case "${1:-help}" in
+  setup)    bash "$REPO/scripts/host-setup.sh" ;;
+  up|start) cmd_up ;;
+  down|stop) cmd_down ;;
+  status)   cmd_status ;;
+  destroy)  running && cmd_down; read -rp "Delete the VM disk and everything on it? [y/N] " a
+            [[ $a == [yY] ]] && rm -f "$DISK" "$SEED" && say "VM deleted (base image kept)" ;;
+  provision) need_vm; sync_repo; vssh "sudo TK5_SHA256=${TK5_SHA256:-} bash ~/zlab/scripts/provision.sh ~/zlab" ;;
+  sync)     need_vm; sync_repo; say "repo synced to ~/zlab in the VM" ;;
+  ssh)      shift; need_vm; exec ssh -t "${SSHOPT[@]}" "$H" "$@" ;;
+  console)  need_vm; exec ssh -t "${SSHOPT[@]}" "$H" 'tmux attach -t mvs' ;;
+  oper)     shift; need_vm; vssh "mvscmd $(printf '%q ' "$@")" ;;
+  ipl)      need_vm; vssh 'sudo systemctl start mvs'; wait_mvs ;;
+  shutdown) need_vm; say "orderly shutdown: SHUTNOW, \$PJES2, Z EOD, QUIESCE"; vssh 'sudo systemctl stop mvs'; say "MVS is down" ;;
+  web)      xdg-open "http://localhost:$P_HERC" 2>/dev/null || open "http://localhost:$P_HERC" ;;
+  tso)      cmd_tso ;;
+  job|sub|jobs|spool|put|cat|ds|members|purge|cmd|info)
+            exec python3 "$REPO/tools/zosmf.py" "$@" ;;
+  scenario) shift; need_vm; sync_repo; exec ssh -t "${SSHOPT[@]}" "$H" "zscenario $(printf '%q ' "$@")" ;;
+  labs-setup) cmd_labs_setup ;;
+  test)     need_vm; exec bash "$REPO/tests/run.sh" ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 1 ;;
+esac

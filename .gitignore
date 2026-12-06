@@ -1,0 +1,6 @@
+*.qcow2
+*.img
+*.iso
+id_ed25519*
+__pycache__/
+labs/13-incident-response-capstone/my-incidents.md

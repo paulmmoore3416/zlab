@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# mvs-start — IPL MVS 3.8J TK5 under Hercules with the interactive panel.
+# Run inside tmux (mvs.service does this): `tmux attach -t mvs` shows the
+# Hercules panel, where MVS console commands are typed with a leading /.
+# TK5's unattended/mode file ships with a Windows CRLF, which makes ./mvs
+# silently fall into daemon mode (no way to type commands) -- fix it first.
+set -euo pipefail
+cd "${TK5_HOME:-/opt/mvs-tk5}"
+printf 'CONSOLE\n' > unattended/mode
+for f in log/3033.log log/hardcopy.log; do        # keep 5 previous logs
+  [[ -s $f ]] && mv -f "$f" "${f%.log}.$(date +%Y%m%d-%H%M%S).log"
+done
+ls -1t log/3033.*.log 2>/dev/null | tail -n +6 | xargs -r rm -f
+ls -1t log/hardcopy.*.log 2>/dev/null | tail -n +6 | xargs -r rm -f
+exec ./mvs

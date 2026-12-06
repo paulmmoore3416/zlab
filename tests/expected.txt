@@ -1,0 +1,34 @@
+# Lab verification manifest: <jcl path> <expected result> [as USER/PASS]
+# expected:  CC<=n (max condition code) | ABEND:Sxxx | JCLERROR ; optional as=USER/PASS
+# Order matters: later labs build on earlier ones.
+labs/02-jcl-and-jes2/01-allocate.jcl                      CC<=0
+labs/02-jcl-and-jes2/02-load-and-print.jcl                CC<=0
+labs/03-datasets-and-catalogs/01-pds-members.jcl          CC<=0
+labs/03-datasets-and-catalogs/02-backup-compress.jcl      CC<=0
+labs/03-datasets-and-catalogs/03-catalog.jcl              CC<=0
+labs/04-vsam-idcams/01-define-load-ksds.jcl               CC<=0
+labs/04-vsam-idcams/02-export-import.jcl                  CC<=0
+labs/05-cobol-batch-application/01-setup-libraries.jcl    CC<=0
+@put labs/05-cobol-batch-application/CUSTRPT.cbl HERC01.ZLAB.COBOL(CUSTRPT)
+labs/05-cobol-batch-application/02-compile-link.jcl       CC<=0
+labs/05-cobol-batch-application/03-run.jcl                CC<=4
+labs/06-abend-troubleshooting/01-s0c7-bad-data.jcl        ABEND:S0C7
+labs/06-abend-troubleshooting/02-s806-not-found.jcl       ABEND:S806
+labs/06-abend-troubleshooting/03-jcl-error-dsn.jcl        JCLERROR
+labs/06-abend-troubleshooting/04-s013-member.jcl          ABEND:S013
+labs/06-abend-troubleshooting/05-sd37-space.jcl           ABEND:SD37
+labs/06-abend-troubleshooting/06-compile-with-clist.jcl     CC<=0
+labs/07-sort-gdg-batch-flow/01-define-gdg.jcl             CC<=8
+labs/07-sort-gdg-batch-flow/02-daily-cycle.jcl            CC<=4
+labs/07-sort-gdg-batch-flow/02-daily-cycle.jcl            CC<=4
+labs/07-sort-gdg-batch-flow/03-proc-symbolics.jcl         CC<=4
+labs/09-security-rakf/01-list-security.jcl                CC<=0
+labs/09-security-rakf/02-violation-as-herc03.jcl          ABEND:S913  as=HERC03/PASS4U
+labs/09-security-rakf/04-undo.jcl                         CC<=8
+labs/09-security-rakf/03-protect-and-grant.jcl            CC<=0
+labs/09-security-rakf/05-read-as-user.jcl                 CC<=0 as=AUDITR1/AUDIT26
+labs/09-security-rakf/05-read-as-user.jcl                 ABEND:S913  as=HERC03/PASS4U
+labs/09-security-rakf/04-undo.jcl                         CC<=0
+labs/12-rexx-and-zowe-automation/01-rexx-batch.jcl        CC<=0
+# Not automated (needs the operator steps of lab 10 first, verified by hand):
+#   labs/10-storage-dasd-management/01-use-new-volume.jcl   CC<=0

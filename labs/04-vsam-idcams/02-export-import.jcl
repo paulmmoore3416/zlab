@@ -1,0 +1,23 @@
+//HERC01E  JOB (ZLAB),'VSAM BACKUP',CLASS=A,MSGCLASS=X,
+//             MSGLEVEL=(1,1),NOTIFY=HERC01
+//*--------------------------------------------------------------------
+//* LAB 04-2  Back up the KSDS with EXPORT and restore it with IMPORT
+//* -- the standard VSAM backup/reorg/migration pattern.
+//* Give the portable data set an explicit BLKSIZE: without one, MVS
+//* 3.8 IMPORT rejects it with IDC3606I PORTABILITY DATA SET IN ERROR.
+//*--------------------------------------------------------------------
+//EXPORT   EXEC PGM=IDCAMS
+//SYSPRINT DD SYSOUT=*
+//BACKUP   DD DSN=HERC01.ZLAB.CUSTOMER.EXPORT,DISP=(NEW,CATLG,DELETE),
+//            UNIT=SYSDA,SPACE=(TRK,(5,5)),DCB=(BLKSIZE=6233)
+//SYSIN    DD *
+  EXPORT HERC01.ZLAB.CUSTOMER.KSDS OUTFILE(BACKUP) TEMPORARY
+/*
+//IMPORT   EXEC PGM=IDCAMS,COND=(0,NE)
+//SYSPRINT DD SYSOUT=*
+//BACKUP   DD DSN=HERC01.ZLAB.CUSTOMER.EXPORT,DISP=(OLD,DELETE)
+//SYSIN    DD *
+  IMPORT INFILE(BACKUP) OUTDATASET(HERC01.ZLAB.CUSTOMER.KSDS) -
+         OBJECTS((HERC01.ZLAB.CUSTOMER.KSDS VOLUMES(TSO001)))
+  PRINT INDATASET(HERC01.ZLAB.CUSTOMER.KSDS) CHARACTER COUNT(2)
+/*

@@ -1,0 +1,18 @@
+//HERC01L  JOB (ZLAB),'RUNAWAY EXTRACT',CLASS=A,MSGCLASS=X,
+//             MSGLEVEL=(1,1)
+//* zlab scenario: a "runaway" job that loops while holding the
+//* customer master exclusively (DISP=OLD).
+//REXX     EXEC PGM=BREXX,PARM='RXRUN',REGION=8192K
+//STEPLIB  DD DSN=BREXX.LINKLIB,DISP=SHR
+//RXLIB    DD DSN=BREXX.RXLIB,DISP=SHR
+//STDIN    DD DUMMY
+//STDOUT   DD SYSOUT=*,DCB=(RECFM=FB,LRECL=140,BLKSIZE=5600)
+//STDERR   DD SYSOUT=*,DCB=(RECFM=FB,LRECL=140,BLKSIZE=5600)
+//LOCKED   DD DSN=HERC01.ZLAB.CUSTOMER.DATA,DISP=OLD
+//RXRUN    DD DATA,DLM=@@
+/* REXX - never ends */
+n = 0
+do forever
+  n = n + 1
+end
+@@

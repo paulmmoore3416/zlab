@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# zlab-newvol VOLSER CUU [MODEL]   e.g.  zlab-newvol ZLAB01 193
+# "Install a new disk" on the emulated machine:
+#   1. build an empty 3390 image with Hercules dasdload (label + VTOC)
+#   2. attach it to the running Hercules at device address CUU
+#   3. record it in conf/local.cnf so it is attached at every IPL
+# MVS-side steps (V cuu,ONLINE / M cuu,VOL=(SL,volser),USE=STORAGE /
+# VATLST00) are yours to do as the operator -- see labs/10.
+set -euo pipefail
+vol=${1:?volser}; cuu=${2:?device address, e.g. 193}; model=${3:-3390-1}
+TK5="${TK5_HOME:-/opt/mvs-tk5}"; cd "$TK5"
+export LD_LIBRARY_PATH="$TK5/hercules/linux/64/lib:$TK5/hercules/linux/64/lib/hercules"
+img="dasd/${vol,,}.${cuu,,}"
+[[ -e $img ]] && { echo "$img already exists"; exit 1; }
+printf '%s %s *\nSYSVTOC VTOC TRK 15\n' "$vol" "$model" > "/tmp/$vol.ctl"
+hercules/linux/64/bin/dasdload -z "/tmp/$vol.ctl" "$img" 2>&1 | grep -E 'VTOC starts|cylinders written'
+mvscmd -h "attach $cuu 3390 $img cu=3990" | grep -E 'HHC00414I|HHC.*E ' || true
+line="$cuu 3390 $img cu=3990"
+grep -qF "$img" conf/local.cnf || echo "$line" >> conf/local.cnf
+echo "Attached $vol at $cuu and added to conf/local.cnf:  $line"
+echo "Next (MVS console):  V $cuu,ONLINE   then   M $cuu,VOL=(SL,$vol),USE=STORAGE"

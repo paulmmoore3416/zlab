@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""zscenario — on-call incident simulator for the zlab MVS system.
+
+Each scenario breaks something the way it breaks in production, hands you a
+ticket, and checks whether you fixed it *properly* (not just made the symptom
+go away).  You work it with the same tools an operator/sysprog uses: the MVS
+console (tmux attach -t mvs, or mvscmd), JES2 commands, TSO/ISPF and job output.
+
+  zscenario list                 scenarios and their status
+  zscenario start N              break the system and print the ticket
+  zscenario check N              verify your fix (exit 0 = resolved)
+  zscenario hint N [LEVEL]       hints 1..3, increasingly specific
+  zscenario reset N              undo the scenario (gives up / cleans up)
+"""
+import json, os, re, subprocess, sys, time
+from importlib.machinery import SourceFileLoader
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for cand in (os.path.join(HERE, "zosmf.py"), os.path.join(HERE, "zosmf"), "/usr/local/bin/zosmf"):
+    if os.path.exists(cand):
+        Z = SourceFileLoader("zosmf", cand).load_module()
+        break
+REPO = os.environ.get("ZLAB_REPO", os.path.expanduser("~/zlab"))
+SDIR = os.path.join(REPO, "scenarios")
+STATE = os.path.expanduser("~/.zscenario")
+os.makedirs(STATE, exist_ok=True)
+TTY = sys.stdout.isatty()
+
+
+def c(code, s):
+    return f"\033[{code}m{s}\033[0m" if TTY else s
+
+
+def mvscmd(cmd, wait=3, herc=False):
+    args = ["mvscmd", "-w", str(wait)] + (["-h"] if herc else []) + [cmd]
+    return subprocess.run(args, capture_output=True, text=True).stdout
+
+
+def submit(path, user=None, pw=None, hold=False):
+    jcl = open(path).read()
+    if hold:
+        jcl = jcl.replace("MSGLEVEL=(1,1)", "MSGLEVEL=(1,1),TYPRUN=HOLD", 1)
+    if user:
+        Z.USER, Z.PASS = user, pw
+    try:
+        j = Z.req("PUT", "/restjobs/jobs", jcl, ctype="text/plain")
+    finally:
+        Z.USER = os.environ.get("ZOSMF_USER", "HERC01")
+        Z.PASS = os.environ.get("ZOSMF_PASS", "CUL8TR")
+    return j["jobname"], j["jobid"]
+
+
+def jobs(prefix):
+    return Z.req("GET", f"/restjobs/jobs?owner=*&prefix={prefix}")
+
+
+def jobnum(jid):
+    return int(re.sub(r"\D", "", jid) or 0)
+
+
+def latest(name, after=0):
+    js = [j for j in jobs(name) if j["jobname"] == name and jobnum(j["jobid"]) > after]
+    return max(js, key=lambda j: jobnum(j["jobid"])) if js else None
+
+
+def wait_job(name, jid, secs=120):
+    for _ in range(secs):
+        j = Z.req("GET", f"/restjobs/jobs/{name}/{jid}")
+        if j["status"] == "OUTPUT":
+            return j
+        time.sleep(1)
+    return j
+
+
+def rc_ok(rc, maxcc=4):
+    m = re.match(r"CC (\d+)", rc or "")
+    return bool(m) and int(m.group(1)) <= maxcc
+
+
+def save(n, **kw):
+    json.dump(kw, open(os.path.join(STATE, f"{n}.json"), "w"))
+
+
+def load(n):
+    p = os.path.join(STATE, f"{n}.json")
+    return json.load(open(p)) if os.path.exists(p) else None
+
+
+def highest_jobnum():
+    js = jobs("*")
+    return max((jobnum(j["jobid"]) for j in js if j["jobid"].startswith("JOB")), default=0)
+
+
+def tcp_open(port):
+    return subprocess.run(["nc", "-z", "-w", "2", "localhost", str(port)], capture_output=True).returncode == 0
+
+
+def tso_batch(cmds, user="HERC01", pw="CUL8TR"):
+    """Run TSO commands in batch (IKJEFT01) and return SYSTSPRT."""
+    jcl = ("//HERC01Z  JOB (ZLAB),'ZSCENARIO',CLASS=A,MSGCLASS=X\n"
+           "//TSO      EXEC PGM=IKJEFT01\n//SYSTSPRT DD SYSOUT=*\n//SYSTSIN  DD *\n"
+           + "".join(f"  {x}\n" for x in cmds) + "/*\n")
+    for step in ("RAKFUSER", "RAKFPROF"):
+        if any(x.split()[0] in ("ADDSD", "PERMIT", "RDELETE", "ADDUSER", "DELUSER", "ALTUSER", "CONNECT")
+               for x in cmds):
+            jcl += f"//{step} EXEC {step}\n"
+    j = Z.req("PUT", "/restjobs/jobs", jcl, ctype="text/plain")
+    wait_job(j["jobname"], j["jobid"])
+    out = ""
+    for f in Z.req("GET", f"/restjobs/jobs/{j['jobname']}/{j['jobid']}/files"):
+        if f["ddname"] == "SYSTSPRT":
+            out += Z.req("GET", f"/restjobs/jobs/{j['jobname']}/{j['jobid']}/files/{f['id']}/records", raw=True)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Scenarios.  Each: title, severity, ticket, hints, start(), check(), reset()
+# --------------------------------------------------------------------------
+class Scenario:
+    sev = "P3"
+    hints = []
+
+    def reset(self):
+        pass
+
+
+class StuckQueue(Scenario):
+    title = "Batch jobs stuck 'awaiting execution'"
+    sev = "P2"
+    ticket = """INC0104231  P2  Batch
+Since about 10 minutes ago no batch job starts. Developers' jobs show as
+queued in the input queue but never begin executing. Nothing changed on our
+side (says the app team). Restore batch processing and confirm job HERC01T,
+already submitted, completes."""
+    hints = ["Which JES2 resource actually selects jobs for execution? Display it: $DI",
+             "Initiators that are DRAINED take no new work. JES2 can start them again.",
+             "$SI starts all initiators (or $SI1 for one). Then watch HERC01T with $DA / $DJ."]
+
+    def start(self):
+        mvscmd("$PI", 3)
+        n, j = submit(os.path.join(SDIR, "hello.jcl"))
+        save(1, job=j)
+        time.sleep(2)
+
+    def check(self):
+        st = load(1)
+        di = mvscmd("$DI", 3)
+        drained = [l for l in di.splitlines() if re.search(r"DRAIN|HALTED", l)]
+        j = Z.req("GET", f"/restjobs/jobs/HERC01T/{st['job']}")
+        ok_inits = not drained and "INIT" in di
+        return [("All initiators active ($DI)", ok_inits, "\n".join(drained)),
+                ("HERC01T ran and ended CC 0000", j["status"] == "OUTPUT" and rc_ok(j.get("retcode"), 0),
+                 f"status={j['status']} rc={j.get('retcode')}")]
+
+    def reset(self):
+        mvscmd("$SI", 3)
+
+
+class Contention(Scenario):
+    title = "Billing job hangs, produces nothing"
+    sev = "P2"
+    ticket = """INC0104377  P2  Batch / Billing
+Job HERC01BL (customer billing report) started 40 minutes ago and is still
+'executing' but has not used any CPU and written nothing. Billing cut-off is
+in one hour. Find out why it is not progressing, resolve it with the least
+damage, and make sure HERC01BL completes. Record what was blocking it."""
+    hints = ["Look at the console messages for HERC01BL right after it started (IEF... messages).",
+             "IEF099I JOB ... WAITING FOR DATA SETS -- IEF863I names the data set. Who holds it? D A,L",
+             "HERC01L holds HERC01.ZLAB.CUSTOMER.DATA DISP=OLD and is looping. Cancel it: C HERC01L"]
+
+    def start(self):
+        base = highest_jobnum()
+        submit(os.path.join(SDIR, "loop.jcl"))
+        time.sleep(3)
+        n, j = submit(os.path.join(SDIR, "billing.jcl"))
+        save(2, job=j, base=base)
+        time.sleep(3)
+
+    def check(self):
+        st = load(2)
+        b = Z.req("GET", f"/restjobs/jobs/HERC01BL/{st['job']}")
+        loop = latest("HERC01L", st["base"])
+        return [("Blocking job HERC01L is no longer running",
+                 loop is not None and loop["status"] == "OUTPUT", f"HERC01L={loop and loop['status']}"),
+                ("HERC01BL completed with RC <= 4", b["status"] == "OUTPUT" and rc_ok(b.get("retcode")),
+                 f"status={b['status']} rc={b.get('retcode')}")]
+
+    def reset(self):
+        mvscmd("C HERC01L", 3)
+
+
+class HeldJob(Scenario):
+    title = "Payroll job never ran"
+    ticket = """INC0104410  P3  Payroll
+The scheduler submitted payroll job HERC01PY at 06:00. HR says no payroll
+register was produced and nobody can see the job 'running'. Get it to run.
+Do NOT resubmit it -- the job must run exactly once."""
+    hints = ["Is the job on the spool at all? Find it with $DQ or $DJ / zosmf jobs HERC01PY",
+             "$DJ shows its status; a job can be held on purpose (TYPRUN=HOLD) or by an operator ($HJ).",
+             "Release it: $AJnn (nn = the JES job number), then confirm it ends CC 0000."]
+
+    def start(self):
+        base = highest_jobnum()
+        n, j = submit(os.path.join(SDIR, "payroll.jcl"), hold=True)
+        save(3, job=j, base=base)
+
+    def check(self):
+        st = load(3)
+        mine = [x for x in jobs("HERC01PY") if jobnum(x["jobid"]) > st["base"]]
+        j = Z.req("GET", f"/restjobs/jobs/HERC01PY/{st['job']}")
+        return [("The original HERC01PY ran and ended CC 0000",
+                 j["status"] == "OUTPUT" and rc_ok(j.get("retcode"), 0), f"status={j['status']} rc={j.get('retcode')}"),
+                ("It was not resubmitted (exactly one HERC01PY)", len(mine) == 1, f"{len(mine)} found")]
+
+    def reset(self):
+        st = load(3)
+        if st:
+            mvscmd(f"$PJ{jobnum(st['job'])}", 2)
+
+
+class FtpDown(Scenario):
+    title = "Inbound file transfers refused"
+    ticket = """INC0104502  P3  Integration
+Partners' nightly file uploads to the mainframe FTP server (port 2121) fail
+with 'connection refused' since the maintenance window. Restore the service
+and confirm it is listening."""
+    hints = ["Which started task provides FTP on this system? D A,L lists what is running.",
+             "FTPD is missing from D A,L. Started tasks are started with the S (START) command.",
+             "S FTPD, then look for FTPD054I LISTENING ON ANY PORT 2121."]
+
+    def start(self):
+        mvscmd("P FTPD", 5)
+
+    def check(self):
+        da = mvscmd("D A,L", 3)
+        return [("FTPD started task is active (D A,L)", re.search(r"\bFTPD\b", da) is not None, ""),
+                ("Port 2121 accepts connections", tcp_open(2121), "")]
+
+    def reset(self):
+        mvscmd("S FTPD", 5)
+
+
+class BadFeed(Scenario):
+    title = "Nightly report abended S0C7"
+    sev = "P2"
+    ticket = """INC0104588  P2  Batch / Finance
+Nightly job HERC01NB abended S0C7 at 02:14. Finance needs the customer
+balance report by 08:00. The input feed HERC01.ZLAB.FEED.DAILY comes from an
+upstream system. Find the cause, correct the data (the upstream team confirms
+customer 300003's balance is 12500.20), rerun the job from
+HERC01.ZLAB.JCL(NIGHTLY) and make sure it completes."""
+    hints = ["Read HERC01NB's output: which step abended, and what does S0C7 mean?",
+             "S0C7 = data exception: packed/zoned arithmetic on non-numeric data. Browse the feed: "
+             "balance is columns 29-37, 9 digits, implied 2 decimals.",
+             "Record 300003 has '0012,500.' in cols 29-37. Make it 001250020, then submit "
+             "HERC01.ZLAB.JCL(NIGHTLY) (ISPF SUB, or zosmf sub 'HERC01.ZLAB.JCL(NIGHTLY)')."]
+
+    def start(self):
+        if not self._feed_exists():
+            n, j = submit(os.path.join(SDIR, "feed-alloc.jcl"))
+            wait_job(n, j)
+        Z.cmd_put([os.path.join(SDIR, "feed-daily.txt"), "HERC01.ZLAB.FEED.DAILY"])
+        Z.cmd_put([os.path.join(SDIR, "nightly.jcl"), "HERC01.ZLAB.JCL(NIGHTLY)"])
+        base = highest_jobnum()
+        n, j = submit(os.path.join(SDIR, "nightly.jcl"))
+        wait_job(n, j)
+        save(5, job=j, base=base)
+
+    def _feed_exists(self):
+        r = Z.req("GET", "/restfiles/ds?dslevel=HERC01.ZLAB.FEED.DAILY")
+        return bool(r and r.get("items"))
+
+    def check(self):
+        st = load(5)
+        feed = Z.req("GET", "/restfiles/ds/HERC01.ZLAB.FEED.DAILY", raw=True)
+        bad = [l[:6] for l in feed.splitlines() if l.strip() and not l[28:37].isdigit()]
+        rec = [l for l in feed.splitlines() if l.startswith("300003")]
+        after = [x for x in jobs("HERC01NB") if jobnum(x["jobid"]) > jobnum(st["job"])]
+        good = [x for x in after if x["status"] == "OUTPUT" and rc_ok(x.get("retcode"))]
+        return [("Feed has no non-numeric balances", not bad, f"bad records: {bad}"),
+                ("Customer 300003 balance corrected to 0012500.20",
+                 bool(rec) and rec[0][28:37] == "001250020", rec[0][28:37] if rec else "missing"),
+                ("HERC01NB rerun completed RC <= 4", bool(good),
+                 ", ".join(f"{x['jobid']} {x.get('retcode')}" for x in after) or "not rerun yet")]
+
+
+class InitClasses(Scenario):
+    title = "CLASS=A jobs no longer start after a change"
+    sev = "P2"
+    ticket = """INC0104611  P2  Batch
+After last night's JES2 change (CHG0071: 'rebalance initiator classes')
+no CLASS=A job starts, but CLASS=S work runs fine. Job HERC01T is waiting.
+Restore CLASS=A processing without stopping the other classes."""
+    hints = ["Initiators select jobs by class. Display what each one selects: $DI",
+             "No initiator has class A in its C= list any more. $TIn,classes changes it (this JES2 level: $TI1,A -- z/OS: $T I1,CLASS=A).",
+             "e.g. $TI1,A  (original: I1=A I2=BA I3=HBA I4=SHB I5=SBA I6=SC)"]
+    ORIG = {1: "A", 2: "BA", 3: "HBA", 4: "SHB", 5: "SBA", 6: "SC"}
+
+    def start(self):
+        for i, cl in self.ORIG.items():
+            new = cl.replace("A", "") or "Z"
+            mvscmd(f"$TI{i},{new}", 1)
+        n, j = submit(os.path.join(SDIR, "hello.jcl"))
+        save(6, job=j)
+
+    def check(self):
+        st = load(6)
+        di = mvscmd("$DI", 3)
+        classes = re.findall(r"INIT\s+(\d+)\s+\S+\s+\S+\s+C=(\w+)", di)
+        has_a = any("A" in cl for _, cl in classes)
+        has_s = any("S" in cl for _, cl in classes)
+        j = Z.req("GET", f"/restjobs/jobs/HERC01T/{st['job']}")
+        return [("At least one initiator selects class A", has_a, " ".join(f"I{i}={c}" for i, c in classes)),
+                ("Class S still served", has_s, ""),
+                ("HERC01T ran (CC 0000)", j["status"] == "OUTPUT" and rc_ok(j.get("retcode"), 0),
+                 f"status={j['status']}")]
+
+    def reset(self):
+        for i, cl in self.ORIG.items():
+            mvscmd(f"$TI{i},{cl}", 1)
+
+
+class AccessDenied(Scenario):
+    title = "Reporting user denied access (S913)"
+    ticket = """REQ0020871  P3  Security
+User HERC03 (reporting team) gets S913 reading HERC01.ZLAB.CUSTOMER.DATA
+since this morning's security hardening. Their manager approved READ access
+for HERC03 only (CHG0042). Grant exactly that -- the data set must stay
+closed to everyone else (UACC stays NONE), and HERC03 must not be able to
+update it."""
+    hints = ["LISTP HERC01.ZLAB shows the profile and its access list (TSO, as HERC01).",
+             "PERMIT the profile CLASS(DATASET) ID(HERC03) ACCESS(READ). RAKF also accepts a group as ID.",
+             "Changes are on disk only until you refresh: run the RAKFPROF procedure (or S RAKFPROF)."]
+
+    def start(self):
+        out = tso_batch(["RDELETE HERC01.ZLAB.CUSTOMER.* CLASS(DATASET)",
+                         "ADDSD HERC01.ZLAB.CUSTOMER.* UACC(NONE)",
+                         "PERMIT HERC01.ZLAB.CUSTOMER.* CLASS(DATASET) ID(ADMIN) ACCESS(ALTER)"])
+        save(7, out=out[-200:])
+
+    def check(self):
+        def run_as(path, user, pw):
+            n, j = submit(path, user, pw)
+            return wait_job(n, j).get("retcode")
+        rd = run_as(os.path.join(SDIR, "read-cust.jcl"), "HERC03", "PASS4U")
+        up = run_as(os.path.join(SDIR, "update-cust.jcl"), "HERC03", "PASS4U")
+        h4 = run_as(os.path.join(SDIR, "read-cust.jcl"), "HERC04", "PASS4U")
+        lp = tso_batch(["LISTP HERC01.ZLAB.CUSTOMER"])
+        return [("HERC03 can read", rc_ok(rd, 0), f"rc={rd}"),
+                ("HERC03 still cannot update (S913)", "913" in (up or ""), f"rc={up}"),
+                ("Others (HERC04) still denied", "913" in (h4 or ""), f"rc={h4}"),
+                ("Profile UACC is still NONE", "UACC=NONE" in lp, "")]
+
+    def reset(self):
+        tso_batch(["RDELETE HERC01.ZLAB.CUSTOMER.* CLASS(DATASET)"])
+
+
+SCENARIOS = {1: StuckQueue(), 2: Contention(), 3: HeldJob(), 4: FtpDown(),
+             5: BadFeed(), 6: InitClasses(), 7: AccessDenied()}
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    op = a[0]
+    if op == "list":
+        for n, s in SCENARIOS.items():
+            started = c(33, "in progress") if load(n) else ""
+            done = c(32, "resolved") if os.path.exists(os.path.join(STATE, f"{n}.done")) else ""
+            print(f"  {n}  {s.sev}  {s.title:48} {done or started}")
+        return 0
+    n = int(a[1]) if len(a) > 1 else 0
+    s = SCENARIOS.get(n)
+    if not s:
+        sys.exit("unknown scenario; zscenario list")
+    if op == "start":
+        need = Z.req("GET", "/restfiles/ds?dslevel=HERC01.ZLAB.LOADLIB")
+        if not (need and need.get("items")):
+            sys.exit("Scenarios use the lab 02 + 05 data and CUSTRPT program. Run: zlab labs-setup")
+        print(c(2, f"Setting up scenario {n} ..."), flush=True)
+        for f in (f"{n}.done",):
+            p = os.path.join(STATE, f)
+            os.path.exists(p) and os.remove(p)
+        s.start()
+        print("\n" + c(1, "  " + s.ticket.replace("\n", "\n  ")) + "\n")
+        print(c(2, f"  When you think it is fixed:  zscenario check {n}    stuck?  zscenario hint {n}"))
+        return 0
+    if op == "check":
+        if not load(n) and n not in (4,):
+            sys.exit(f"scenario {n} not started (zscenario start {n})")
+        results = s.check()
+        ok = all(r[1] for r in results)
+        for name, good, detail in results:
+            print(f"  {c(32, 'PASS') if good else c(31, 'FAIL')}  {name}" + (f"  {c(2, detail)}" if detail and not good else ""))
+        if ok:
+            open(os.path.join(STATE, f"{n}.done"), "w").write(time.ctime())
+            print(c(32, f"\n  Resolved. Now write the incident note: symptom, cause, fix, prevention."))
+        return 0 if ok else 1
+    if op == "hint":
+        lvl = int(a[2]) if len(a) > 2 else 1
+        for i in range(min(lvl, len(s.hints))):
+            print(f"  hint {i + 1}: {s.hints[i]}")
+        return 0
+    if op == "reset":
+        s.reset()
+        p = os.path.join(STATE, f"{n}.json")
+        os.path.exists(p) and os.remove(p)
+        print(f"scenario {n} reset")
+        return 0
+    sys.exit("usage: zscenario list|start N|check N|hint N [1-3]|reset N")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

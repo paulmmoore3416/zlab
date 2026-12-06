@@ -1,0 +1,40 @@
+name: live-mvs
+# Boots MVS 3.8J TK5 directly on the runner (no VM) and runs every lab job
+# against it. Heavy (~450 MB download), so manual + weekly.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+jobs:
+  labs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      TK5_HOME: ${{ github.workspace }}/mvs-tk5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch TK5 (cached)
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: mvs-tk5.zip
+          key: tk5-update6-8c5e42f6
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: curl -fsSL -o mvs-tk5.zip https://www.prince-webdesign.nl/images/downloads/mvs-tk5.zip
+      - name: Verify and unpack
+        run: |
+          echo "8c5e42f6083fb52c8c9b904a12fbc6a70398ced219134318e49157f327112968  mvs-tk5.zip" | sha256sum -c -
+          unzip -q mvs-tk5.zip && chmod -R u+x mvs-tk5
+      - name: IPL
+        run: |
+          sudo install -m755 tools/mvscmd /usr/local/bin/
+          tmux new-session -d -s mvs -x 160 -y 50 "$PWD/tools/mvs-start"
+          for i in $(seq 180); do grep -q HTTPD054I "$TK5_HOME/log/3033.log" 2>/dev/null && break; sleep 2; done
+          grep -q HTTPD054I "$TK5_HOME/log/3033.log" || { tail -50 "$TK5_HOME/log/3033.log"; exit 1; }
+      - name: Run every lab job
+        run: bash tests/run.sh
+      - name: Incident scenarios (break, check fails, fix, check passes)
+        run: bash tests/scenarios.sh
+      - name: Console log
+        if: always()
+        run: tail -200 "$TK5_HOME/log/3033.log" || true

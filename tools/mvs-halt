@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# mvs-halt — orderly MVS shutdown, then stop Hercules.
+# Runs TK5's automated sequence (scripts/shutdown):
+#   F BSPPILOT,SHUTNOW -> $HASP099 -> $PJES2 -> $HASP085 -> Z EOD
+#   -> IEE334I -> QUIESCE -> stopall / sysclear / quit
+# Practise doing these by hand in lab 11 before relying on this.
+set -uo pipefail
+LOG="${TK5_HOME:-/opt/mvs-tk5}/log/3033.log"
+tmux has-session -t mvs 2>/dev/null || { echo "Hercules not running"; exit 0; }
+# BSPPILOT ignores SHUTNOW while the IPL automation is still running, so
+# wait for "MVS038J ... system initialization complete" first.
+for _ in $(seq 300); do grep -q MVS038J "$LOG" 2>/dev/null && break; sleep 1; done
+tmux send-keys -t mvs -l -- "script scripts/shutdown"; tmux send-keys -t mvs Enter
+for _ in $(seq "${HALT_TIMEOUT:-240}"); do
+  tmux has-session -t mvs 2>/dev/null || { echo "MVS shut down cleanly"; exit 0; }
+  sleep 1
+done
+echo "Shutdown did not finish in time; forcing Hercules to stop" >&2
+tmux send-keys -t mvs -l -- "quit force"; tmux send-keys -t mvs Enter; sleep 5
+tmux kill-session -t mvs 2>/dev/null || true

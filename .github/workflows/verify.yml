@@ -1,0 +1,39 @@
+name: verify
+on:
+  push:
+  pull_request:
+jobs:
+  static:
+    name: Lint JCL, COBOL, shell, Python
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: JCL / COBOL column rules
+        run: python3 tests/lint.py
+      - name: ShellCheck
+        run: |
+          sudo apt-get install -y -qq shellcheck >/dev/null
+          shellcheck -S warning zlab scripts/*.sh tools/mvs-start tools/mvs-halt tools/mvscmd tools/zlab-newvol tests/*.sh
+      - name: Python syntax
+        run: python3 -m py_compile tools/zosmf.py && python3 -c "import ast,sys; ast.parse(open('tools/zscenario').read())"
+  cobol:
+    name: Compile and run CUSTRPT with GnuCOBOL
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get install -y -qq gnucobol >/dev/null
+      - name: Compile (IBM dialect)
+        run: cobc -x -std=ibm -o custrpt labs/05-cobol-batch-application/CUSTRPT.cbl
+      - name: Run against the lab 02 customer data (same result as on MVS)
+        run: |
+          # MVS files are fixed 80-byte records with no newlines; build the same
+          sed -n '/^\/\/SYSUT1   DD \*/,/^\/\*/p' labs/02-jcl-and-jes2/02-load-and-print.jcl \
+            | sed '1d;$d' | awk '{printf "%-80s", $0}' > custin.dat
+          set +e
+          DD_CUSTIN=custin.dat DD_RPTOUT=rptout.txt ./custrpt; rc=$?
+          set -e
+          fold -w 133 rptout.txt | sed 's/ *$//' | tee report.txt
+          echo "RETURN-CODE=$rc"
+          test "$rc" -eq 4
+          grep -q 'CENTRAL HOSPITAL.*OVER LMT' report.txt
+          grep -q 'TOTAL BALANCES: *319,060.18' report.txt
