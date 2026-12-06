@@ -2,7 +2,7 @@
 # Run every lab job against the live system and compare with tests/expected.txt.
 # Usage: tests/run.sh   (needs ZOSMF_URL reachable, i.e. `zlab up` done)
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 Z="python3 tools/zosmf.py"
 pass=0 fail=0 n=0
 while read -r path expect opt; do

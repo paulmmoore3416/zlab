@@ -32,7 +32,8 @@ J
        $Z job /tmp/permit.jcl --quiet >/dev/null 2>&1 ;;
   esac
 }
-for n in ${*:-1 2 3 4 5 6 7}; do
+if (($#)); then list=("$@"); else list=(1 2 3 4 5 6 7); fi
+for n in "${list[@]}"; do
   echo "== scenario $n"
   $S start "$n" >/dev/null || { echo "   start failed"; fail=$((fail+1)); continue; }
   if $S check "$n" >/dev/null 2>&1; then echo "   FAIL: check passed before the fix (scenario did not break anything)"; fail=$((fail+1)); $S reset "$n" >/dev/null; continue; fi
