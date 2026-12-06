@@ -8,6 +8,7 @@ security**), 14 guided labs, and an **incident simulator** that breaks the syste
 the way production breaks and checks how you fix it.
 
 [![verify](https://github.com/paulmmoore3416/zlab/actions/workflows/verify.yml/badge.svg)](https://github.com/paulmmoore3416/zlab/actions/workflows/verify.yml)
+[![live MVS](https://github.com/paulmmoore3416/zlab/actions/workflows/live.yml/badge.svg)](https://github.com/paulmmoore3416/zlab/actions/workflows/live.yml)
 ![labs](https://img.shields.io/badge/lab%20jobs%20verified-28%2F28-brightgreen)
 ![scenarios](https://img.shields.io/badge/incident%20scenarios%20verified-7%2F7-brightgreen)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -144,8 +145,10 @@ including the ones that are *supposed* to fail:
 
 [`tests/scenarios.sh`](tests/scenarios.sh) breaks each incident scenario,
 checks that the checker fails, applies the reference fix and checks that it
-passes (7/7). CI lints all JCL (column 72!), compiles the COBOL with GnuCOBOL
-and shellchecks the scripts on every push.
+passes (7/7). CI lints all JCL (column 72!), compiles and runs the COBOL with
+GnuCOBOL and shellchecks the scripts on every push, and the **live-MVS**
+workflow IPLs MVS 3.8J on a GitHub runner every week and runs every lab job
+and incident scenario against it.
 
 The labs keep a **field notes** section with the real problems hit while
 building them, such as a CRLF in TK5's config that silently disabled the console,
